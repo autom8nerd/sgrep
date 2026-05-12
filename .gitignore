@@ -1,0 +1,10 @@
+/target
+
+# Local model artifacts; keep large binary models out of git.
+/models/
+*.onnx
+ROADMAP.md
+
+# Local sgrep indexes.
+.sgrep_index
+*.sgrep_index
