@@ -4,6 +4,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ort::session::Session;
 
+mod text;
+
+use text::discover_chunks;
+
 /// sgrep: local-first semantic grep powered by offline ONNX embeddings.
 #[derive(Debug, Parser)]
 #[command(name = "sgrep")]
@@ -26,12 +30,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Recursively index text/markdown files under a path.
+    /// Recursively discover and chunk text/markdown files under a path.
     ///
-    /// Phase 1 validates model loading only; recursive indexing lands in Phase 2.
+    /// Phase 2 prints discovered chunks and line ranges. Embedding/storage lands in Phase 3.
     Index {
         /// Directory or file to index.
         path: PathBuf,
+
+        /// Number of source lines per chunk.
+        #[arg(long, default_value_t = 20)]
+        chunk_lines: usize,
+
+        /// Number of overlapping source lines between adjacent chunks.
+        #[arg(long, default_value_t = 4)]
+        overlap_lines: usize,
+
+        /// Maximum number of chunk previews to print.
+        #[arg(long, default_value_t = 25)]
+        preview_limit: usize,
     },
 
     /// Explicitly validate that the configured ONNX model can be loaded.
@@ -50,13 +66,50 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Command::Index { path }) => {
-            load_model(&cli.model)?;
-            println!(
-                "Phase 1 OK: model loaded. Indexing scaffold received path: {}",
-                path.display()
-            );
-            println!("Phase 2 will walk text/md files, clean text, and create chunks.");
+        Some(Command::Index {
+            path,
+            chunk_lines,
+            overlap_lines,
+            preview_limit,
+        }) => {
+            let report = discover_chunks(&path, chunk_lines, overlap_lines)?;
+
+            println!("Index discovery complete for {}", path.display());
+            println!("  files seen:    {}", report.files_seen);
+            println!("  files indexed: {}", report.files_indexed);
+            println!("  files skipped: {}", report.files_skipped);
+            println!("  chunks:        {}", report.chunks.len());
+
+            let preview_count = usize::min(preview_limit, report.chunks.len());
+            if preview_count > 0 {
+                println!();
+                println!(
+                    "Chunk preview showing {preview_count} of {}:",
+                    report.chunks.len()
+                );
+            }
+
+            for chunk in report.chunks.iter().take(preview_count) {
+                let preview = chunk_preview(&chunk.text, 96);
+                println!(
+                    "{}:{}-{}  {}",
+                    chunk.path.display(),
+                    chunk.start_line,
+                    chunk.end_line,
+                    preview
+                );
+            }
+
+            if report.chunks.len() > preview_count {
+                println!(
+                    "... {} more chunks not shown",
+                    report.chunks.len() - preview_count
+                );
+            }
+
+            println!();
+            println!("Phase 2 OK: recursive text discovery and chunking are working.");
+            println!("Phase 3 will embed these chunks and persist them to .sgrep_index.");
         }
         Some(Command::LoadModel) => {
             load_model(&cli.model)?;
@@ -73,13 +126,26 @@ fn main() -> Result<()> {
             println!("Phase 4 will embed the query and rank chunks by cosine similarity.");
         }
         None => {
-            println!("sgrep Phase 1 scaffold is installed.");
+            println!("sgrep Phase 2 scaffold is installed.");
+            println!("Try: sgrep index <path>");
             println!("Try: sgrep --model models/all-MiniLM-L6-v2/model.onnx load-model");
-            println!("Next phases will add: sgrep index <path> and sgrep \"query\".");
+            println!("Next phases will add vector storage and semantic search.");
         }
     }
 
     Ok(())
+}
+
+fn chunk_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+
+    let mut preview = collapsed.chars().take(max_chars).collect::<String>();
+    preview.push('…');
+    preview
 }
 
 fn load_model(model_path: &Path) -> Result<Session> {
