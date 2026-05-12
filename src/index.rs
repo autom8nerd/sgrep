@@ -133,6 +133,45 @@ impl SemanticIndex {
         Ok(index)
     }
 
+    pub fn set_embedding_dim_from_chunks(&mut self) -> Result<()> {
+        let Some(first_embedded_chunk) =
+            self.chunks.iter().find(|chunk| !chunk.embedding.is_empty())
+        else {
+            self.embedding_dim = 0;
+            return Ok(());
+        };
+
+        let embedding_dim = first_embedded_chunk.embedding.len();
+        if embedding_dim == 0 {
+            anyhow::bail!("cannot persist zero-dimensional embeddings");
+        }
+
+        for chunk in &self.chunks {
+            if chunk.embedding.len() != embedding_dim {
+                anyhow::bail!(
+                    "inconsistent embedding dimensions: expected {}, got {} for {}:{}-{}",
+                    embedding_dim,
+                    chunk.embedding.len(),
+                    chunk.path.display(),
+                    chunk.start_line,
+                    chunk.end_line
+                );
+            }
+        }
+
+        self.embedding_dim = embedding_dim;
+        Ok(())
+    }
+
+    pub fn is_searchable(&self) -> bool {
+        self.embedding_dim > 0
+            && !self.chunks.is_empty()
+            && self
+                .chunks
+                .iter()
+                .all(|chunk| chunk.embedding.len() == self.embedding_dim)
+    }
+
     pub fn summary(&self) -> IndexSummary {
         IndexSummary {
             source_root: self.source_root.clone(),
@@ -236,5 +275,23 @@ mod tests {
         assert_eq!(loaded.chunks[0].start_line, 3);
         assert_eq!(loaded.chunks[0].end_line, 7);
         assert_eq!(loaded.chunks[0].embedding, Vec::<f32>::new());
+    }
+
+    #[test]
+    fn derives_embedding_dim_from_chunks() {
+        let chunks = vec![TextChunk {
+            path: PathBuf::from("docs/example.md"),
+            start_line: 1,
+            end_line: 1,
+            text: "chunk".to_string(),
+        }];
+
+        let mut index =
+            SemanticIndex::from_chunks(Path::new("docs"), Path::new("model.onnx"), chunks).unwrap();
+        index.chunks[0].embedding = vec![0.6, 0.8];
+        index.set_embedding_dim_from_chunks().unwrap();
+
+        assert_eq!(index.embedding_dim, 2);
+        assert!(index.is_searchable());
     }
 }

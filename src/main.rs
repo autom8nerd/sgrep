@@ -4,10 +4,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ort::session::Session;
 
+mod embed;
 mod index;
+mod search;
 mod text;
 
+use embed::Embedder;
 use index::SemanticIndex;
+use search::search_index;
 use text::discover_chunks;
 
 /// sgrep: local-first semantic grep powered by offline ONNX embeddings.
@@ -26,15 +30,31 @@ struct Cli {
     )]
     model: PathBuf,
 
+    /// Path to the local tokenizer.json file.
+    #[arg(
+        long,
+        value_name = "TOKENIZER.json",
+        default_value = "models/all-MiniLM-L6-v2/tokenizer.json"
+    )]
+    tokenizer: PathBuf,
+
     /// Path to the local sgrep index file.
     #[arg(long, value_name = "INDEX", default_value = ".sgrep_index")]
     index: PathBuf,
+
+    /// Maximum token sequence length passed to the embedding model.
+    #[arg(long, default_value_t = 256)]
+    max_seq_len: usize,
+
+    /// Number of search results to return.
+    #[arg(long, default_value_t = 10)]
+    top_k: usize,
 
     #[command(subcommand)]
     command: Option<Command>,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 enum Command {
     /// Recursively discover and chunk text/markdown files under a path.
     ///
@@ -62,19 +82,22 @@ enum Command {
     /// Explicitly validate that the configured ONNX model can be loaded.
     LoadModel,
 
-    /// Explicit search command. The final CLI will also support: sgrep "query".
-    ///
-    /// Phase 1 validates model loading only; query embedding and vector search land later.
+    /// Explicit search command.
     Search {
         /// Natural language search query.
         query: Vec<String>,
     },
+
+    /// Default shorthand for `sgrep "query"`.
+    #[command(external_subcommand)]
+    DefaultSearch(Vec<String>),
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let command = cli.command.clone();
 
-    match cli.command {
+    match command {
         Some(Command::Index {
             path,
             chunk_lines,
@@ -83,7 +106,25 @@ fn main() -> Result<()> {
         }) => {
             let report = discover_chunks(&path, chunk_lines, overlap_lines)?;
 
-            let index = SemanticIndex::from_chunks(&path, &cli.model, report.chunks)?;
+            println!("Loading local embedding model...");
+            let mut embedder = Embedder::load(&cli.model, &cli.tokenizer, cli.max_seq_len)?;
+
+            let mut index = SemanticIndex::from_chunks(&path, &cli.model, report.chunks)?;
+            let total_chunks = index.chunks.len();
+            for (idx, chunk) in index.chunks.iter_mut().enumerate() {
+                if idx == 0 || (idx + 1) % 25 == 0 || idx + 1 == total_chunks {
+                    println!("Embedding chunk {}/{}", idx + 1, total_chunks);
+                }
+                chunk.embedding = embedder.embed_text(&chunk.text).with_context(|| {
+                    format!(
+                        "failed to embed {}:{}-{}",
+                        chunk.path.display(),
+                        chunk.start_line,
+                        chunk.end_line
+                    )
+                })?;
+            }
+            index.set_embedding_dim_from_chunks()?;
             index.save(&cli.index)?;
 
             println!("Index discovery complete for {}", path.display());
@@ -122,8 +163,7 @@ fn main() -> Result<()> {
             }
 
             println!();
-            println!("Phase 3 OK: chunks persisted to local binary index storage.");
-            println!("Phase 4 will embed these chunks and write normalized vectors.");
+            println!("Phase 4 OK: chunks embedded and persisted to local binary index storage.");
         }
         Some(Command::Inspect) => {
             let index = SemanticIndex::load(&cli.index)?;
@@ -141,22 +181,57 @@ fn main() -> Result<()> {
             println!("Phase 1 OK: ONNX model is loadable on this machine.");
         }
         Some(Command::Search { query }) => {
-            let query = query.join(" ");
-            if query.trim().is_empty() {
-                anyhow::bail!("search query cannot be empty");
-            }
-
-            load_model(&cli.model)?;
-            println!("Phase 1 OK: model loaded. Search scaffold received query: {query}");
-            println!("Phase 4 will embed the query and rank chunks by cosine similarity.");
+            run_search(&cli, query)?;
+        }
+        Some(Command::DefaultSearch(query)) => {
+            run_search(&cli, query)?;
         }
         None => {
-            println!("sgrep Phase 3 scaffold is installed.");
-            println!("Try: sgrep index <path>");
-            println!("Try: sgrep inspect");
-            println!("Try: sgrep --model models/all-MiniLM-L6-v2/model.onnx load-model");
-            println!("Next phase will add model inference, embeddings, and semantic search.");
+            println!("sgrep is ready.");
+            println!("Index:  sgrep index <path>");
+            println!("Search: sgrep \"query\"");
+            println!("Inspect: sgrep inspect");
+            println!("Model check: sgrep --model models/all-MiniLM-L6-v2/model.onnx load-model");
         }
+    }
+
+    Ok(())
+}
+
+fn run_search(cli: &Cli, query_parts: Vec<String>) -> Result<()> {
+    let query = query_parts.join(" ");
+    if query.trim().is_empty() {
+        anyhow::bail!("search query cannot be empty");
+    }
+
+    let index = SemanticIndex::load(&cli.index)?;
+    if !index.is_searchable() {
+        anyhow::bail!(
+            "index {} does not contain embeddings yet\n\nRun `sgrep index <path>` with a valid --model and --tokenizer first.",
+            cli.index.display()
+        );
+    }
+
+    let mut embedder = Embedder::load(&cli.model, &cli.tokenizer, cli.max_seq_len)?;
+    let query_embedding = embedder.embed_text(&query)?;
+
+    let results = search_index(&index, &query_embedding, cli.top_k);
+    if results.is_empty() {
+        println!("No results found.");
+        return Ok(());
+    }
+
+    for (rank, result) in results.iter().enumerate() {
+        let chunk = result.chunk;
+        println!(
+            "{}. {:.4}  {}:{}-{}",
+            rank + 1,
+            result.score,
+            chunk.path.display(),
+            chunk.start_line,
+            chunk.end_line
+        );
+        println!("   {}", chunk_preview(&chunk.text, 180));
     }
 
     Ok(())
